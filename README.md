@@ -4,7 +4,7 @@
 
 MIND range ce que vous dites à votre assistant (notes, projets, réunions, contacts, décisions), le relie, et le retrouve par le sens. Les notes sont de simples fichiers Markdown rangés dans un coffre sur un serveur qui vous appartient. L'assistant y lit et y écrit à travers un connecteur MCP protégé par mot de passe. La recherche comprend les reformulations grâce à un petit modèle d'IA libre, Granite d'IBM, qui tourne sur le serveur lui-même : aucune note ne part chez un tiers pour être indexée. Les liens entre notes, projets et personnes sont garantis par le serveur (il refuse un lien vers un projet qui n'existe pas et réécrit les liens quand on renomme). Rien n'est jamais supprimé : corbeille, historique de toutes les versions toutes les 5 minutes, sauvegarde chaque nuit. Il n'y a ni application à installer ni skill à ajouter pour s'en servir : le mode d'emploi voyage avec le connecteur. MIND s'installe en dix minutes avec un seul fichier, soit sur un petit serveur neuf (par exemple une VM Hostinger KVM 2), soit à côté de vos services sur un serveur qui fait déjà tourner Docker.
 
-Version 1.1.0 - [page d'installation](docs/installation.md) - [Docker existant](docs/docker-existant.md) - [utilisation](docs/utilisation.md) - [fonctionnement](docs/fonctionnement.md) - [sécurité](docs/securite.md) - [dépannage](docs/depannage.md)
+Version 1.1.0 - [page d'installation](docs/installation.md) - [Docker existant](docs/docker-existant.md) - [utilisation](docs/utilisation.md) - [fonctionnement](docs/fonctionnement.md) - [sécurité](docs/securite.md) - [dépannage](docs/depannage.md) - [présentation et suivi d'installation (PowerPoint)](docs/MIND-presentation-et-suivi-installation.pptx)
 
 ## Ce que fait MIND
 
