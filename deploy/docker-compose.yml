@@ -1,0 +1,54 @@
+# MIND - deux services : le second cerveau (mind) et le frontal HTTPS (caddy, profil "frontal").
+# Mode serveur : seul Caddy est joignable depuis Internet (ports 80 et 443), le service mind n'a aucun port publie.
+# Mode docker  : Caddy n'est pas lance ; docker-compose.local.yml (genere) publie mind sur 127.0.0.1 pour votre frontal.
+name: mind
+services:
+  mind:
+    build:
+      context: ./app
+      network: ${MIND_BUILD_NETWORK:-default}
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-python:3.12-slim}
+    image: mind:local
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      HOME: /tmp
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp
+    volumes:
+      - ./coffre:/coffre
+      - ./data:/data
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: ${MIND_MEM:-5g}
+    pids_limit: 512
+    networks: [interne]
+    logging: &journaux
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+  caddy:
+    profiles: [frontal]
+    image: ${CADDY_IMAGE:-caddy:2}
+    restart: unless-stopped
+    depends_on: [mind]
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      MIND_DOMAIN: ${MIND_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/data:/data
+      - ./caddy/config:/config
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    networks: [interne]
+    logging: *journaux
+networks:
+  interne: {}

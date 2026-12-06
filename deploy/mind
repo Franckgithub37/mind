@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# MIND - commande d'administration, a lancer en root sur le serveur (terminal hPanel ou SSH).
+set -uo pipefail
+DIR="${MIND_DIR:-/opt/mind}"
+UIDM=10001
+cd "$DIR" 2>/dev/null || { echo "MIND n'est pas installe dans $DIR"; exit 1; }
+[ "$(id -u)" = 0 ] || { echo "A lancer en root : sudo mind $*"; exit 1; }
+# shellcheck disable=SC1091
+set -a; . ./.env; set +a
+ETAT="$DIR/data/etat"
+ACCES="${MIND_ACCES:-/root/MIND-ACCES.txt}"
+dc() { docker compose --project-directory "$DIR" "$@"; }
+g() { setpriv --reuid $UIDM --regid $UIDM --clear-groups env HOME=/tmp git --git-dir="$DIR/historique.git" --work-tree="$DIR/coffre" "$@"; }
+ok() { printf '  [ OK ]        %s\n' "$*"; }
+att() { printf '  [ ATTENTION ] %s\n' "$*"; AVERT=$((AVERT + 1)); }
+ko() { printf '  [ ECHEC ]     %s\n' "$*"; ECHECS=$((ECHECS + 1)); }
+AVERT=0; ECHECS=0
+
+nouveau_mdp() {  # 4 groupes de 5 caracteres sans ambiguite (environ 100 bits)
+	python3 - <<'PY'
+import secrets
+a = "abcdefghjkmnpqrstuvwxyz23456789"
+print("-".join("".join(secrets.choice(a) for _ in range(5)) for _ in range(4)))
+PY
+}
+
+hash_mdp() {  # lit le mot de passe sur l'entree standard, ecrit le hash scrypt
+	python3 -c '
+import hashlib, secrets, sys
+pw = sys.stdin.read().strip()
+salt = secrets.token_bytes(16)
+dk = hashlib.scrypt(pw.encode(), salt=salt, n=2**15, r=8, p=1, maxmem=128 * 1024 * 1024, dklen=32)
+print("scrypt$32768$8$1$" + salt.hex() + "$" + dk.hex())'
+}
+
+ecrire_acces() {  # $1 = mot de passe en clair
+	umask 077
+	cat > "$ACCES" <<EOF
+MIND - vos acces (fichier lisible par root uniquement)
+=======================================================
+Adresse du connecteur : ${PUBLIC_URL}/mcp
+Mot de passe          : $1
+Genere le             : $(date '+%Y-%m-%d %H:%M')
+
+A faire maintenant
+1. Copiez ces deux lignes dans votre gestionnaire de mots de passe.
+2. Dans Claude ou ChatGPT : ajoutez un connecteur personnalise avec l'adresse ci-dessus,
+   puis saisissez le mot de passe quand la page MIND s'ouvre.
+3. Une fois note, vous pouvez effacer ce fichier :  mind acces --effacer
+
+Ne collez jamais ce mot de passe dans une conversation avec un assistant.
+Commandes utiles : mind etat | mind diagnostic | mind motdepasse | mind sauvegarde
+EOF
+	chmod 600 "$ACCES"
+}
+
+c_etat() {
+	echo "MIND $(cat "$DIR/VERSION" 2>/dev/null) - ${PUBLIC_URL}"
+	dc ps --format '  {{.Service}} : {{.Status}}' 2>/dev/null
+	if [ -f "$ETAT/index.json" ]; then
+		python3 - "$ETAT/index.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+m = d.get("etat_modele") or ""
+if m.startswith("indisponible"):
+    m = "pas encore telecharge, nouvel essai automatique toutes les 10 minutes"
+print(f"  recherche : {d.get('recherche')} (modele : {m})")
+print(f"  notes indexees : {d.get('notes_indexees')} / extraits : {d.get('extraits')}")
+p = d.get("dernier_passage") or {}
+if p:
+    print(f"  derniere indexation : {p.get('le')} ({p.get('duree_s')} s)")
+PY
+	else
+		echo "  recherche : premiere indexation en cours"
+	fi
+	for f in sauvegarde historique mise_a_jour; do
+		[ -f "$ETAT/$f.txt" ] && echo "  $f : $(head -c 200 "$ETAT/$f.txt")"
+	done
+	df -h "$DIR" | awk 'NR==2 {print "  disque : " $4 " libres sur " $2}'
+}
+
+c_diagnostic() {
+	echo "Diagnostic MIND $(cat "$DIR/VERSION" 2>/dev/null) - $(date '+%Y-%m-%d %H:%M')"
+	for s in $(dc config --services 2>/dev/null); do
+		st=$(dc ps --format '{{.Service}} {{.State}} {{.Health}}' 2>/dev/null | awk -v s=$s '$1==s {print $2, $3}')
+		case "$st" in running*unhealthy*) ko "service $s : en marche mais en mauvaise sante" ;; running*) ok "service $s en marche" ;; *) ko "service $s arrete (mind redemarrer)" ;; esac
+	done
+	ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1)}')
+	[ -n "$ip" ] || ip=$(hostname -I | awk '{print $1}')
+	res=$(getent ahostsv4 "$MIND_DOMAIN" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ')
+	case " $res " in *" $ip "*) ok "le nom $MIND_DOMAIN pointe sur ce serveur ($ip)" ;; *) if [ "${MIND_MODE:-serveur}" = docker ]; then att "le nom $MIND_DOMAIN pointe sur '${res:-rien}' et non sur $ip (normal derriere un relais ou un autre frontal)"; else ko "le nom $MIND_DOMAIN pointe sur '${res:-rien}' et non sur $ip"; fi ;; esac
+	if [ "${MIND_FRONTAL:-caddy}" != caddy ]; then
+		if curl -fsS --max-time 8 "http://127.0.0.1:${MIND_PORT:-8100}/health" 2>/dev/null | grep -q '"ok"'; then ok "MIND repond sur ce serveur (127.0.0.1:${MIND_PORT:-8100})"; else ko "MIND ne repond pas sur 127.0.0.1:${MIND_PORT:-8100} (mind journaux)"; fi
+	fi
+	if curl -fsS --max-time 15 "$PUBLIC_URL/health" 2>/dev/null | grep -q '"ok"'; then ok "HTTPS et certificat valides ($PUBLIC_URL/health)"; elif [ "${MIND_FRONTAL:-caddy}" != caddy ]; then ko "$PUBLIC_URL ne repond pas : votre frontal HTTPS ne transmet pas encore a 127.0.0.1:${MIND_PORT:-8100}"; else ko "HTTPS injoignable ou certificat absent (attendre 2 minutes apres l'installation, puis : mind journaux)"; fi
+	code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST -H 'Content-Type: application/json' -d '{}' "$PUBLIC_URL/mcp" 2>/dev/null)
+	[ "$code" = 401 ] && ok "le connecteur refuse les appels sans connexion (401)" || ko "reponse inattendue du connecteur sans connexion : $code"
+	curl -fsS --max-time 15 "$PUBLIC_URL/.well-known/oauth-authorization-server" 2>/dev/null | grep -q registration_endpoint && ok "connexion OAuth annoncee (enregistrement automatique des assistants)" || ko "metadonnees OAuth absentes"
+	if [ -f "$ETAT/index.json" ]; then
+		m=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d.get('etat_modele'), '|', d.get('recherche'), '|', d.get('notes_indexees'), 'notes')" "$ETAT/index.json")
+		case "$m" in pret*) ok "recherche par le sens active ($m)" ;; *) att "recherche en mode mots exacts pour l'instant ($m) : le modele se telecharge au premier demarrage, sinon mind journaux" ;; esac
+	else att "premiere indexation pas encore terminee"; fi
+	if [ "${MIND_MODE:-serveur}" = docker ]; then
+		ok "mode docker : pare-feu, SSH et mises a jour du systeme restent sous votre responsabilite"
+	else
+		if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then ok "pare-feu actif (22, 80, 443)"; else att "pare-feu ufw inactif"; fi
+		if systemctl is-active --quiet fail2ban 2>/dev/null; then ok "fail2ban actif (protection SSH)"; else att "fail2ban inactif"; fi
+		if [ -f /etc/apt/apt.conf.d/20auto-upgrades ]; then ok "mises a jour de securite automatiques"; else att "mises a jour automatiques non configurees"; fi
+		if sshd -T 2>/dev/null | grep -qi '^passwordauthentication no'; then ok "SSH : connexion par mot de passe desactivee"; else att "SSH accepte encore les mots de passe : ajoutez une cle SSH dans hPanel puis relancez l'installateur"; fi
+	fi
+	[ "$(stat -c %a "$DIR/.env")" = 600 ] && ok "fichier de configuration protege (600)" || ko "droits de .env trop ouverts : chmod 600 $DIR/.env"
+	[ -f "$ACCES" ] && att "le fichier $ACCES contient encore le mot de passe : une fois note, mind acces --effacer"
+	libre=$(df --output=pcent "$DIR" | tail -1 | tr -dc 0-9)
+	[ "${libre:-0}" -lt 85 ] && ok "espace disque : ${libre}% utilises" || att "disque rempli a ${libre}%"
+	if [ -f "$ETAT/sauvegarde.txt" ]; then ok "derniere sauvegarde : $(head -c 120 "$ETAT/sauvegarde.txt")"; else att "aucune sauvegarde pour l'instant (la premiere a lieu cette nuit ; tout de suite : mind sauvegarde)"; fi
+	n=$(g rev-list --count HEAD 2>/dev/null || echo 0)
+	[ "$n" -gt 0 ] && ok "historique des notes : $n enregistrements" || att "historique des notes pas encore initialise"
+	echo
+	if [ $ECHECS -gt 0 ]; then echo "Resultat : $ECHECS echec(s), $AVERT point(s) d'attention."; return 1; fi
+	echo "Resultat : tout fonctionne ($AVERT point(s) d'attention)."
+}
+
+c_motdepasse() {
+	pw=$(nouveau_mdp)
+	h=$(printf '%s' "$pw" | hash_mdp) || { echo "Echec du calcul"; exit 1; }
+	grep -v '^LOGIN_PASSWORD_HASH=' .env > .env.tmp
+	printf "LOGIN_PASSWORD_HASH='%s'\n" "$h" >> .env.tmp
+	chmod 600 .env.tmp && mv .env.tmp .env
+	dc up -d mind >/dev/null 2>&1
+	sleep 3
+	c_deconnecter quiet
+	ecrire_acces "$pw"
+	echo "Nouveau mot de passe genere. Tous les assistants ont ete deconnectes."
+	echo "Lisez-le avec :  mind acces   puis reconnectez le connecteur dans Claude ou ChatGPT."
+}
+
+c_initialiser() {  # premiere installation : cree le mot de passe sans redemarrer quoi que ce soit
+	pw=$(nouveau_mdp); h=$(printf '%s' "$pw" | hash_mdp)
+	printf "LOGIN_PASSWORD_HASH='%s'\n" "$h" >> .env
+	ecrire_acces "$pw"
+}
+
+c_deconnecter() {
+	dc exec -T mind python -c "
+import sqlite3
+from mind import config
+db = sqlite3.connect(config.AUTH_DB)
+for t in ('access', 'refresh', 'codes', 'pending'):
+    db.execute('DELETE FROM ' + t)
+db.commit()" && { [ "${1:-}" = quiet ] || echo "Tous les assistants sont deconnectes : ils devront redemander le mot de passe."; }
+}
+
+c_sauvegarde() {
+	mkdir -p "$DIR/sauvegardes" "$ETAT"; chmod 700 "$DIR/sauvegardes"
+	stamp=$(date +%Y-%m-%d_%H%M)
+	f="$DIR/sauvegardes/mind_$stamp.tar.gz"
+	c_historique_enregistrer quiet
+	if tar -czf "$f" -C "$DIR" coffre historique.git data/auth .env Caddyfile docker-compose.yml VERSION 2>/dev/null && tar -tzf "$f" >/dev/null; then
+		(cd "$DIR/sauvegardes" && sha256sum "mind_$stamp.tar.gz" > "mind_$stamp.tar.gz.sha256")
+		chmod 600 "$f"
+		find "$DIR/sauvegardes" -name 'mind_*.tar.gz*' -mtime +"${MIND_RETENTION_JOURS:-14}" -delete
+		n=$(find "$DIR/sauvegardes" -name 'mind_*.tar.gz' | wc -l)
+		echo "$(date '+%Y-%m-%d %H:%M') - $(du -h "$f" | cut -f1) - $n sauvegarde(s) conservee(s) sur le serveur" > "$ETAT/sauvegarde.txt"
+		chown $UIDM:$UIDM "$ETAT/sauvegarde.txt"
+		[ "${1:-}" = quiet ] || echo "Sauvegarde verifiee : $f"
+	else
+		rm -f "$f"; echo "$(date '+%Y-%m-%d %H:%M') - ECHEC de la sauvegarde" > "$ETAT/sauvegarde.txt"; echo "Echec de la sauvegarde"; return 1
+	fi
+}
+
+c_restaurer() {
+	f="${1:-}"
+	[ -n "$f" ] || { echo "Sauvegardes disponibles :"; ls -1t "$DIR/sauvegardes"/mind_*.tar.gz 2>/dev/null; echo "Usage : mind restaurer <fichier> --oui"; return 1; }
+	[ -f "$f" ] || { echo "Fichier introuvable : $f"; return 1; }
+	[ "${2:-}" = "--oui" ] || { echo "Cette commande remplace le coffre actuel par celui de la sauvegarde (l'actuel est mis de cote, rien n'est efface)."; echo "Pour confirmer : mind restaurer $f --oui"; return 1; }
+	if [ -f "$f.sha256" ]; then (cd "$(dirname "$f")" && sha256sum -c --quiet "$(basename "$f").sha256") || { echo "Empreinte incorrecte : sauvegarde corrompue."; return 1; }; fi
+	tar -tzf "$f" >/dev/null || { echo "Archive illisible."; return 1; }
+	stamp=$(date +%Y%m%d-%H%M%S)
+	dc stop mind >/dev/null 2>&1
+	mkdir -p "$DIR/avant-restauration-$stamp"
+	mv "$DIR/coffre" "$DIR/historique.git" "$DIR/avant-restauration-$stamp/" 2>/dev/null
+	tar -xzf "$f" -C "$DIR" coffre historique.git data/auth
+	chown -R $UIDM:$UIDM "$DIR/coffre" "$DIR/historique.git" "$DIR/data"
+	rm -f "$DIR/data/index/index.sqlite3"*
+	dc start mind >/dev/null 2>&1
+	echo "Coffre restaure depuis $f. L'ancien etat est dans $DIR/avant-restauration-$stamp. L'index se reconstruit (1 a 5 minutes)."
+}
+
+c_historique_enregistrer() {
+	[ -d "$DIR/historique.git" ] || return 0
+	g add -A >/dev/null 2>&1
+	if ! g diff --cached --quiet 2>/dev/null; then
+		g commit -q -m "MIND $(date '+%Y-%m-%d %H:%M')" >/dev/null 2>&1
+	fi
+	mkdir -p "$ETAT"
+	echo "$(g log -1 --format='%cd' --date=format:'%Y-%m-%d %H:%M' 2>/dev/null) - $(g rev-list --count HEAD 2>/dev/null || echo 0) enregistrements" > "$ETAT/historique.txt"
+	chown $UIDM:$UIDM "$ETAT/historique.txt" 2>/dev/null
+	[ "${1:-}" = quiet ] || cat "$ETAT/historique.txt"
+}
+
+case "${1:-aide}" in
+	etat) c_etat ;;
+	diagnostic) c_diagnostic ;;
+	acces)
+		if [ "${2:-}" = "--effacer" ]; then shred -u "$ACCES" 2>/dev/null || rm -f "$ACCES"; echo "Fichier efface. En cas d'oubli : mind motdepasse"
+		elif [ -f "$ACCES" ]; then cat "$ACCES"
+		else echo "Adresse du connecteur : ${PUBLIC_URL}/mcp"; echo "Le mot de passe n'est plus sur le serveur (seule son empreinte y est). Oublie ? ->  mind motdepasse"; fi ;;
+	motdepasse) c_motdepasse ;;
+	_initialiser) c_initialiser ;;
+	deconnecter) c_deconnecter ;;
+	sauvegarde) c_sauvegarde "${2:-}" ;;
+	sauvegardes) ls -lht "$DIR/sauvegardes"/mind_*.tar.gz 2>/dev/null || echo "Aucune sauvegarde" ;;
+	restaurer) c_restaurer "${2:-}" "${3:-}" ;;
+	historique)
+		if [ "${2:-}" = "--enregistrer" ]; then c_historique_enregistrer "${3:-}"; else g log --date=format:'%Y-%m-%d %H:%M' --format='%cd  %s' --stat -n "${2:-10}" | head -n 80; fi ;;
+	journaux) dc logs --tail "${2:-80}" --no-log-prefix mind; echo "--- caddy"; dc logs --tail 15 --no-log-prefix caddy 2>&1 | cut -c1-300 ;;
+	redemarrer) dc restart && echo "MIND redemarre." ;;
+	arreter) dc stop && echo "MIND arrete (mind redemarrer pour relancer)." ;;
+	reindexer) rm -f "$DIR/data/index/index.sqlite3"*; dc restart mind >/dev/null && echo "Index efface : il se reconstruit depuis les notes (suivre avec mind etat)." ;;
+	miseajour)
+		dc build --pull mind && dc pull caddy; dc up -d
+		echo "$(cat "$DIR/VERSION") - image reconstruite le $(date '+%Y-%m-%d %H:%M')" > "$ETAT/mise_a_jour.txt"; chown $UIDM:$UIDM "$ETAT/mise_a_jour.txt"
+		docker image prune -f >/dev/null; echo "Images mises a jour." ;;
+	*)
+		cat <<'EOF'
+MIND - commandes
+  mind etat            resume : services, recherche, sauvegarde, disque
+  mind diagnostic      controle complet (a copier a votre assistant en cas de souci : aucun secret affiche)
+  mind acces           adresse du connecteur et mot de passe initial   (--effacer une fois note)
+  mind motdepasse      nouveau mot de passe + deconnexion de tous les assistants
+  mind deconnecter     deconnecte tous les assistants (ils redemanderont le mot de passe)
+  mind sauvegarde      sauvegarde immediate          | mind sauvegardes : liste
+  mind restaurer F     remet le coffre d'une sauvegarde (l'etat actuel est mis de cote)
+  mind historique [n]  derniers enregistrements de l'historique des notes
+  mind journaux [n]    journaux techniques
+  mind reindexer       reconstruit l'index de recherche
+  mind redemarrer | arreter | miseajour
+EOF
+		;;
+esac

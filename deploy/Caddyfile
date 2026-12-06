@@ -1,0 +1,27 @@
+# MIND - frontal HTTPS. Le certificat est obtenu et renouvele automatiquement (Let's Encrypt).
+{$MIND_DOMAIN} {
+	encode zstd gzip
+	request_body {
+		max_size 4MB
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Robots-Tag "noindex, nofollow"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+	@robots path /robots.txt
+	respond @robots "User-agent: *
+Disallow: /
+" 200
+	reverse_proxy mind:8100 {
+		flush_interval -1
+	}
+	log {
+		output file /data/logs/acces.log {
+			roll_size 10MiB
+			roll_keep 5
+		}
+	}
+}

@@ -1,0 +1,10 @@
+# Versions figees le 2026-12-06 (image testee de bout en bout). Pas de PyTorch : le modele tourne avec ONNX Runtime.
+mcp==1.30.0
+uvicorn==0.55.0
+python-multipart==0.0.34
+numpy==2.5.5
+rank-bm25==0.2.2
+PyYAML==6.0.4
+onnxruntime==1.32.0
+tokenizers==0.23.3
+huggingface_hub==2.6.0
